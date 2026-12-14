@@ -111,7 +111,10 @@ kvm-switch update         # self-update from the latest GitHub release
 kvm-switch update --check # check for a newer version without installing
 ```
 
-`kvm-switch update` downloads the latest release tarball for your OS+arch and swaps the running binary in place. For Homebrew installs, prefer `brew upgrade jensenbox/tap/kvm-switch` instead — the in-place update works but bypasses brew's bookkeeping.
+`kvm-switch update` downloads this fork's latest release tarball for your OS+arch
+and swaps the running binary in place. Keep this fork separate from the upstream
+Homebrew installation as shown above; upgrading the upstream tap does not install
+these enhancements.
 
 ## Hotkey binding
 
@@ -134,7 +137,7 @@ Built-in shortcuts can't run arbitrary binaries; use one of:
 
   ```lua
   hs.hotkey.bind({"ctrl", "alt"}, "K", function()
-    hs.execute("/usr/local/bin/kvm-switch", true)
+    hs.execute(os.getenv("HOME") .. "/.local/bin/kvm-switch", true)
   end)
   ```
 
