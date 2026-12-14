@@ -2,7 +2,7 @@
 # kvm-switch installer
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/jensenbox/kvm-switch/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/tguless/kvm-switch/main/install.sh | sh
 #
 # Env vars:
 #   KVM_VERSION   Specific version (e.g. v0.1.0). Default: latest release.
@@ -11,7 +11,7 @@
 
 set -eu
 
-REPO="jensenbox/kvm-switch"
+REPO="tguless/kvm-switch"
 BIN="kvm-switch"
 
 # ---------- helpers ----------
@@ -59,7 +59,9 @@ bindir="${prefix}/bin"
 
 need uname
 need tar
-need sha256sum 2>/dev/null || need shasum
+if ! command -v sha256sum >/dev/null 2>&1; then
+    need shasum
+fi
 DL=""
 if command -v curl >/dev/null 2>&1; then
     DL="curl"
@@ -139,15 +141,14 @@ src="$tmp/${BIN}-${version#v}-${target}/${BIN}"
 mkdir -p "$bindir" 2>/dev/null || true
 dst="$bindir/$BIN"
 
-needs_sudo=0
-if ! ( : > "$dst" ) 2>/dev/null; then
-    needs_sudo=1
-fi
-rm -f "$dst" 2>/dev/null || true
-
 if [ -e "$dst" ] && [ -z "${KVM_FORCE:-}" ]; then
     warn "$dst already exists (set KVM_FORCE=1 to overwrite)"
     exit 1
+fi
+
+needs_sudo=0
+if [ ! -w "$bindir" ] || { [ -e "$dst" ] && [ ! -w "$dst" ]; }; then
+    needs_sudo=1
 fi
 
 if [ "$needs_sudo" = "1" ]; then

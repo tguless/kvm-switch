@@ -1,5 +1,86 @@
 # kvm-switch
 
+This is [tguless's enhanced fork](https://github.com/tguless/kvm-switch) of
+[jensenbox/kvm-switch](https://github.com/jensenbox/kvm-switch). It adds selection
+by enumeration index or backend ID, switching all matching displays, a dry run,
+and setup that works when macOS reports duplicate IDs and `model=?`.
+
+## Two identical monitors on a Mac
+
+```sh
+kvm-switch list
+# [0] backend=MacOS id="Gigabyte M32U" mfg=? model=?
+# [1] backend=MacOS id="Gigabyte M32U" mfg=? model=?
+
+# Select just one monitor; indices start at zero.
+kvm-switch --display 0 --dry-run set 0x0f
+kvm-switch --display 0 set 0x0f
+
+# Or send the same input command to both monitors.
+kvm-switch --all --dry-run set 0x0f
+kvm-switch --all set 0x0f
+```
+
+`0x0f` is DisplayPort in the M32U example below. Use the input appropriate to
+each physical connection; `--all` sends the **same value** to every match.
+For different ports, run one `--display INDEX set VALUE` command per monitor.
+Index order can change after reconnecting, waking or restarting: check `list`
+before reusing an index. Identical backend IDs cannot uniquely select a monitor.
+Unknown model fields are not replaced with the ID or the text `"(unknown)"`.
+
+`--id "EXACT ID"` and `--model-name "EXACT MODEL"` can filter targets, optionally
+combined with `--all`. `--display` refers to the original index in `list`, even
+when combined with a filter. Ambiguous selection fails before any switch command
+is sent. Each explicitly supplied CLI selection replaces saved selection, so
+`--display` or `--all` can bypass an older broken setup file. `get` and `set`
+also work without a config. Invalid saved configs produce an error rather than
+silently selecting a different display.
+
+Persist a single index in your normal config:
+
+```toml
+target_input = 0x0f
+[monitor]
+index = 0
+```
+
+Or replace `index = 0` with `all = true` to switch all displays. A unique backend
+ID can instead be saved as `id = "..."`. Existing `model_name` configs remain
+supported. `setup` saves a unique ID if available, otherwise the selected index;
+it no longer writes a non-matching placeholder for an unknown model.
+
+`--all` snapshots the selected handles, attempts every target, and returns a
+nonzero status if any operation fails. Switching can disconnect the control
+path; success means the command was sent, not that video, USB or audio has been
+confirmed. Check all three after testing. This tool does not wake the destination
+computer or change screen timeouts, and may encounter the same no-signal fallback
+as the physical button. Keep the monitor's physical input control available.
+
+## Install this fork on an Apple Silicon Mac
+
+Download the installer from this fork, then install separately from Homebrew:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tguless/kvm-switch/main/install.sh -o /tmp/kvm-switch-install.sh
+KVM_PREFIX="$HOME/.local" sh /tmp/kvm-switch-install.sh
+"$HOME/.local/bin/kvm-switch" --version
+"$HOME/.local/bin/kvm-switch" --all --dry-run set 0x0f
+```
+
+Use the full path above while testing so the upstream Homebrew binary is not
+selected by mistake. Add `$HOME/.local/bin` before `/opt/homebrew/bin` in `PATH`
+if you want this fork to be the default. Release archives are checksummed, not
+Developer ID signed or notarized. To build from source with Rust installed:
+
+```sh
+cargo install --git https://github.com/tguless/kvm-switch --tag v0.3.0 --locked
+```
+
+The original project's Homebrew tap installs upstream, not this fork. Self-update
+in this fork uses `tguless/kvm-switch` releases.
+
+## Original project overview
+
 Tiny cross-platform CLI that flips a monitor's active input via **DDC/CI**.
 
 Built for monitors with a built-in **KVM switch** — where switching the video input also switches the monitor's USB hub. Bind the same hotkey on each computer and you have a one-keystroke KVM with no extra hardware.
@@ -16,93 +97,6 @@ DDC/CI exposes a small set of "VCP" controls on most modern monitors. Feature `0
 2. Writes `target_input` to VCP `0x60` on the matching display.
 
 Because the binary just sends "set input source = X", each host's config holds the value of **the other** host's input. Hit the hotkey here → the monitor flips to the other machine, and the hotkey on *that* machine flips it back.
-
-## Install
-
-### One-liner (Linux + macOS)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/jensenbox/kvm-switch/main/install.sh | sh
-```
-
-Downloads the latest signed release tarball for your OS+arch, verifies the SHA-256, and drops the binary in `~/.local/bin` (Linux) or `/usr/local/bin` (macOS, prompts for `sudo`). On Linux it also reminds you to add yourself to the `i2c` group.
-
-Pin a version: `KVM_VERSION=v0.1.0 curl -fsSL .../install.sh | sh`.
-Custom prefix: `KVM_PREFIX=/opt curl -fsSL .../install.sh | sh`.
-
-### Homebrew (macOS / Linux)
-
-```sh
-brew install jensenbox/tap/kvm-switch
-```
-
-### Build from source
-
-```sh
-git clone https://github.com/jensenbox/kvm-switch
-cd kvm-switch
-cargo build --release
-ln -s "$PWD/target/release/kvm-switch" ~/.local/bin/kvm-switch
-```
-
-### Linux: grant i2c access (one-time)
-
-DDC/CI on Linux is exposed through `/dev/i2c-*`. Two options:
-
-**Group membership (recommended):**
-
-```sh
-sudo usermod -aG i2c "$USER"
-# then log out and back in for the new group to take effect
-```
-
-**Or a udev rule** (if you can't log out — but logout is simpler):
-
-```sh
-echo 'KERNEL=="i2c-[0-9]*", GROUP="i2c", MODE="0660"' | \
-  sudo tee /etc/udev/rules.d/45-kvm-switch-i2c.rules
-sudo udevadm control --reload && sudo udevadm trigger
-```
-
-After either, `kvm-switch list` should print your monitor without `sudo`.
-
-### macOS
-
-No special permissions needed — ddc-hi talks to `CoreDisplay` / `IOKit`. Just build and the binary works.
-
-## Configure
-
-### The easy way — `kvm-switch setup`
-
-```sh
-kvm-switch setup
-```
-
-Walks you through it: detects the connected DDC monitor, reads the current VCP `0x60` value (that's "this machine"), prompts you to switch to the other computer via the OSD joystick, polls until the value changes, then writes the config silently. You don't need to switch back — re-run the command on the other machine to set up the reverse direction.
-
-### The manual way
-
-Write `~/.config/kvm-switch/config.toml` (Linux) or `~/Library/Application Support/kvm-switch/config.toml` (macOS):
-
-```toml
-# The VCP 0x60 value to write when this machine triggers the switch.
-# = the OTHER computer's monitor input.
-target_input = 0x10
-
-# Optional. Only needed if multiple DDC displays are connected.
-# Use the exact model string from `kvm-switch list`.
-# [monitor]
-# model_name = "Gigabyte M32U"
-```
-
-Per-host examples (Gigabyte M32U):
-
-| Host | `target_input` | Means |
-|------|---------------|-------|
-| Linux (on DP-1, `0x0f`) | `0x10` | "flip to Mac (USB-C)" |
-| Mac (on USB-C, `0x10`) | `0x0f` | "flip to Linux (DP-1)" |
-
-**Finding your monitor's values:** `kvm-switch list` to confirm it's seen, then probe with `kvm-switch set 0xNN` while watching the screen. Common ranges: `0x0f` / `0x10` (DisplayPort 1/2), `0x11` / `0x12` (HDMI 1/2), sometimes `0x1B` for USB-C. Capabilities reported by `ddcutil capabilities` are often incomplete — don't trust the advertised list as exhaustive.
 
 ## Usage
 

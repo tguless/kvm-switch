@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use ddc_hi::{Ddc, Display};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -9,6 +9,40 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const VCP_INPUT_SOURCE: u8 = 0x60;
+
+mod selection;
+use selection::{MonitorFilter, MonitorInfo, saved_filter, select_indices};
+
+#[derive(Args, Default)]
+struct SelectionArgs {
+    /// Zero-based index from `list` (may change after reconnecting displays)
+    #[arg(long = "display", global = true, conflicts_with = "all")]
+    index: Option<usize>,
+    /// Exact backend ID from `list`; duplicate IDs still require --display or --all
+    #[arg(long, global = true)]
+    id: Option<String>,
+    /// Exact model name (not the ID); unavailable when list reports model=?
+    #[arg(long, global = true)]
+    model_name: Option<String>,
+    /// Select all matching displays; attempts every selected display even if one fails
+    #[arg(long, global = true)]
+    all: bool,
+}
+
+impl SelectionArgs {
+    fn explicit(&self) -> bool {
+        self.index.is_some() || self.id.is_some() || self.model_name.is_some() || self.all
+    }
+
+    fn filter(&self) -> MonitorFilter {
+        MonitorFilter {
+            index: self.index,
+            id: self.id.clone(),
+            model_name: self.model_name.clone(),
+            all: self.all,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(version, about = "Switch monitor input via DDC/CI")]
@@ -18,6 +52,13 @@ struct Cli {
 
     #[arg(long, help = "Override config path")]
     config: Option<PathBuf>,
+
+    #[command(flatten)]
+    selection: SelectionArgs,
+
+    /// Show selected displays and target input without sending a switch command
+    #[arg(long, global = true)]
+    dry_run: bool,
 }
 
 #[derive(Subcommand)]
@@ -54,15 +95,10 @@ fn parse_hex_u16(s: &str) -> Result<u16, String> {
     u16::from_str_radix(s, 16).map_err(|e| format!("not a hex u16: {e}"))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Config {
     target_input: u16,
     monitor: Option<MonitorFilter>,
-}
-
-#[derive(Deserialize, Default)]
-struct MonitorFilter {
-    model_name: Option<String>,
 }
 
 fn default_config_path() -> Result<PathBuf> {
@@ -72,32 +108,45 @@ fn default_config_path() -> Result<PathBuf> {
 }
 
 fn load_config(path: &PathBuf) -> Result<Config> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("reading config {}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
     toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))
 }
 
-fn pick_display(filter: Option<&MonitorFilter>) -> Result<Display> {
-    let mut matched: Vec<Display> = Display::enumerate()
-        .into_iter()
-        .filter(|d| match filter.and_then(|f| f.model_name.as_ref()) {
-            None => true,
-            Some(want) => d.info.model_name.as_deref() == Some(want.as_str()),
+fn monitor_info(displays: &[Display]) -> Vec<MonitorInfo> {
+    displays
+        .iter()
+        .map(|display| MonitorInfo {
+            id: display.info.id.clone(),
+            model_name: display.info.model_name.clone(),
         })
-        .collect();
+        .collect()
+}
 
-    match matched.len() {
-        0 => bail!("no matching display found"),
-        1 => Ok(matched.remove(0)),
-        n => bail!(
-            "{n} displays match — tighten [monitor].model_name in the config (candidates: {})",
-            matched
-                .iter()
-                .map(|d| d.info.model_name.clone().unwrap_or_else(|| "(unnamed)".into()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+fn selected_displays(filter: &MonitorFilter) -> Result<Vec<(usize, Display)>> {
+    let displays = Display::enumerate();
+    let indices = select_indices(&monitor_info(&displays), filter)?;
+    Ok(displays
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| indices.contains(index))
+        .collect())
+}
+
+fn optional_filter(
+    path: &PathBuf,
+    explicit_path: bool,
+    args: &SelectionArgs,
+) -> Result<MonitorFilter> {
+    // Explicit command-line selection replaces (rather than narrows) saved selection.
+    // This also lets users recover from old setup files containing "(unknown)".
+    if args.explicit() {
+        return Ok(args.filter());
     }
+    if !path.exists() && !explicit_path {
+        return Ok(MonitorFilter::default());
+    }
+    Ok(load_config(path)?.monitor.unwrap_or_default())
 }
 
 fn cmd_list() -> Result<()> {
@@ -106,9 +155,9 @@ fn cmd_list() -> Result<()> {
         println!("no displays detected");
         return Ok(());
     }
-    for d in displays {
+    for (index, d) in displays.into_iter().enumerate() {
         println!(
-            "- backend={:?} id={} mfg={} model={}",
+            "[{index}] backend={:?} id={:?} mfg={} model={}",
             d.info.backend,
             d.info.id,
             d.info.manufacturer_id.as_deref().unwrap_or("?"),
@@ -118,31 +167,64 @@ fn cmd_list() -> Result<()> {
     Ok(())
 }
 
-fn cmd_get(filter: Option<&MonitorFilter>) -> Result<()> {
-    let mut display = pick_display(filter)?;
-    let v = display
-        .handle
-        .get_vcp_feature(VCP_INPUT_SOURCE)
-        .with_context(|| "reading VCP 0x60")?;
-    println!(
-        "VCP 0x60 = 0x{:02x} (mh={:02x} ml={:02x} sh={:02x} sl={:02x})",
-        v.value(),
-        v.mh,
-        v.ml,
-        v.sh,
-        v.sl,
-    );
+fn for_each_selected(
+    filter: &MonitorFilter,
+    mut operation: impl FnMut(usize, &mut Display) -> Result<()>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    // Snapshot the selection before switching: USB/video paths can disappear after a write.
+    for (index, mut display) in selected_displays(filter)? {
+        if let Err(error) = operation(index, &mut display) {
+            failures.push(format!(
+                "display [{index}] id={:?}: {error:#}",
+                display.info.id
+            ));
+        }
+    }
+    if !failures.is_empty() {
+        bail!(
+            "{} display operation(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
     Ok(())
 }
 
-fn cmd_set(value: u16, filter: Option<&MonitorFilter>) -> Result<()> {
-    let mut display = pick_display(filter)?;
-    display
-        .handle
-        .set_vcp_feature(VCP_INPUT_SOURCE, value)
-        .with_context(|| format!("setting VCP 0x60 = 0x{:02x}", value))?;
-    println!("set VCP 0x60 = 0x{:02x}", value);
-    Ok(())
+fn cmd_get(filter: &MonitorFilter) -> Result<()> {
+    for_each_selected(filter, |index, display| {
+        let v = display
+            .handle
+            .get_vcp_feature(VCP_INPUT_SOURCE)
+            .context("reading VCP 0x60")?;
+        println!(
+            "[{index}] id={:?} VCP 0x60 = 0x{:02x}",
+            display.info.id,
+            v.value()
+        );
+        Ok(())
+    })
+}
+
+fn cmd_set(value: u16, filter: &MonitorFilter, dry_run: bool) -> Result<()> {
+    for_each_selected(filter, |index, display| {
+        if dry_run {
+            println!(
+                "[{index}] id={:?} would set VCP 0x60 = 0x{value:02x}",
+                display.info.id
+            );
+            return Ok(());
+        }
+        display
+            .handle
+            .set_vcp_feature(VCP_INPUT_SOURCE, value)
+            .with_context(|| format!("setting VCP 0x60 = 0x{value:02x}"))?;
+        println!(
+            "[{index}] id={:?} sent VCP 0x60 = 0x{value:02x} (verify picture, USB and audio)",
+            display.info.id
+        );
+        Ok(())
+    })
 }
 
 fn prompt(question: &str) -> Result<String> {
@@ -153,7 +235,15 @@ fn prompt(question: &str) -> Result<String> {
     Ok(input.trim().to_string())
 }
 
-fn cmd_setup(force: bool, timeout_secs: u64, config_path: PathBuf) -> Result<()> {
+fn cmd_setup(
+    force: bool,
+    timeout_secs: u64,
+    config_path: PathBuf,
+    args: &SelectionArgs,
+) -> Result<()> {
+    if args.all {
+        bail!("setup configures one display at a time; use --display INDEX, not --all");
+    }
     if config_path.exists() && !force {
         let answer = prompt(&format!(
             "Config {} already exists. Overwrite? [y/N] ",
@@ -172,8 +262,11 @@ fn cmd_setup(force: bool, timeout_secs: u64, config_path: PathBuf) -> Result<()>
         );
     }
 
-    let chosen = if displays.len() == 1 {
-        displays.into_iter().next().unwrap()
+    let infos = monitor_info(&displays);
+    let index = if args.explicit() {
+        select_indices(&infos, &args.filter())?[0]
+    } else if displays.len() == 1 {
+        0
     } else {
         println!("Multiple displays detected:");
         for (i, d) in displays.iter().enumerate() {
@@ -186,20 +279,19 @@ fn cmd_setup(force: bool, timeout_secs: u64, config_path: PathBuf) -> Result<()>
         }
         let answer = prompt("Pick the monitor with the KVM by number: ")?;
         let idx: usize = answer.parse().context("not a number")?;
-        displays
-            .into_iter()
-            .nth(idx)
-            .ok_or_else(|| anyhow!("no display at index {idx}"))?
+        if idx >= displays.len() {
+            bail!("no display at index {idx}");
+        }
+        idx
     };
-
-    let model = chosen
-        .info
-        .model_name
-        .clone()
-        .unwrap_or_else(|| "(unknown)".into());
-    println!("Using display: {model}");
-
-    let mut display = chosen;
+    let filter = saved_filter(&infos, index);
+    if filter.index.is_some() {
+        eprintln!(
+            "Display IDs are empty or duplicated; saving index {index}. Re-run list after reconnecting displays."
+        );
+    }
+    let mut display = displays.into_iter().nth(index).unwrap();
+    println!("Using display [{index}]: {}", display.info.id);
     let initial = display
         .handle
         .get_vcp_feature(VCP_INPUT_SOURCE)
@@ -234,23 +326,18 @@ fn cmd_setup(force: bool, timeout_secs: u64, config_path: PathBuf) -> Result<()>
     }
     println!();
 
-    let target_value = target_value.ok_or_else(|| {
-        anyhow!("timed out — no input change detected within {timeout_secs}s")
-    })?;
+    let target_value = target_value
+        .ok_or_else(|| anyhow!("timed out — no input change detected within {timeout_secs}s"))?;
     println!("Detected other input: 0x{target_value:02x}");
 
-    let body = format!(
-        "# Written by `kvm-switch setup`. Hit your hotkey on this machine\n\
-         # and the monitor flips to `target_input`.\n\
-         target_input = 0x{target_value:02x}\n\
-         \n\
-         [monitor]\n\
-         model_name = \"{model}\"\n",
-    );
+    let body = toml::to_string_pretty(&Config {
+        target_input: target_value,
+        monitor: Some(filter),
+    })
+    .context("serializing config")?;
 
     if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     fs::write(&config_path, body).with_context(|| format!("writing {}", config_path.display()))?;
     println!();
@@ -270,13 +357,13 @@ fn cmd_update(check_only: bool, no_confirm: bool) -> Result<()> {
         if p.contains("/Cellar/") || p.contains("/opt/homebrew/") || p.contains("/linuxbrew/") {
             eprintln!(
                 "warning: this binary lives at {p} — that looks like a Homebrew install.\n\
-                 Prefer `brew upgrade jensenbox/tap/kvm-switch` so brew's bookkeeping stays correct."
+                For the enhanced fork, install from tguless/kvm-switch; the upstream Homebrew tap does not contain these changes."
             );
         }
     }
 
     let builder = self_update::backends::github::Update::configure()
-        .repo_owner("jensenbox")
+        .repo_owner("tguless")
         .repo_name("kvm-switch")
         .bin_name("kvm-switch")
         .show_download_progress(true)
@@ -290,8 +377,8 @@ fn cmd_update(check_only: bool, no_confirm: bool) -> Result<()> {
             .get_latest_release()
             .context("fetching latest release")?;
         println!("Latest release: v{}", release.version);
-        let newer = self_update::version::bump_is_compatible(current, &release.version)
-            .unwrap_or(false);
+        let newer =
+            self_update::version::bump_is_compatible(current, &release.version).unwrap_or(false);
         if newer {
             println!(
                 "An update is available — run `kvm-switch update` (or `-y` to skip the prompt) to install."
@@ -315,27 +402,92 @@ fn cmd_update(check_only: bool, no_confirm: bool) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.dry_run && !matches!(cli.cmd, None | Some(Cmd::Switch) | Some(Cmd::Set { .. })) {
+        bail!("--dry-run is supported only for set and switch");
+    }
+
     match cli.cmd {
         Some(Cmd::List) => cmd_list(),
         Some(Cmd::Get) => {
+            let explicit_path = cli.config.is_some();
             let path = cli.config.map_or_else(default_config_path, Ok)?;
-            let cfg = load_config(&path).ok();
-            cmd_get(cfg.as_ref().and_then(|c| c.monitor.as_ref()))
+            cmd_get(&optional_filter(&path, explicit_path, &cli.selection)?)
         }
         Some(Cmd::Set { value }) => {
+            let explicit_path = cli.config.is_some();
             let path = cli.config.map_or_else(default_config_path, Ok)?;
-            let cfg = load_config(&path).ok();
-            cmd_set(value, cfg.as_ref().and_then(|c| c.monitor.as_ref()))
+            cmd_set(
+                value,
+                &optional_filter(&path, explicit_path, &cli.selection)?,
+                cli.dry_run,
+            )
         }
         Some(Cmd::Setup { force, timeout }) => {
             let path = cli.config.map_or_else(default_config_path, Ok)?;
-            cmd_setup(force, timeout, path)
+            cmd_setup(force, timeout, path, &cli.selection)
         }
         Some(Cmd::Update { check, no_confirm }) => cmd_update(check, no_confirm),
         None | Some(Cmd::Switch) => {
             let path = cli.config.map_or_else(default_config_path, Ok)?;
             let cfg = load_config(&path)?;
-            cmd_set(cfg.target_input, cfg.monitor.as_ref())
+            let filter = if cli.selection.explicit() {
+                cli.selection.filter()
+            } else {
+                cfg.monitor.unwrap_or_default()
+            };
+            cmd_set(cfg.target_input, &filter, cli.dry_run)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectors_work_before_or_after_the_subcommand() {
+        for args in [
+            vec!["kvm-switch", "--display", "1", "set", "0x0f"],
+            vec!["kvm-switch", "set", "0x0f", "--display", "1"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.selection.index, Some(1));
+            assert!(matches!(cli.cmd, Some(Cmd::Set { value: 15 })));
+        }
+        let cli = Cli::try_parse_from(["kvm-switch", "--all", "--dry-run", "set", "0x10"]).unwrap();
+        assert!(cli.selection.all && cli.dry_run);
+        assert!(Cli::try_parse_from(["kvm-switch", "--display", "0", "--all", "get"]).is_err());
+    }
+
+    #[test]
+    fn explicit_selection_bypasses_saved_unknown_model() {
+        // An explicit selector must not read a stale or missing config at all.
+        let args = SelectionArgs {
+            index: Some(1),
+            ..Default::default()
+        };
+        let path = PathBuf::from("a-config-that-does-not-exist.toml");
+        assert_eq!(optional_filter(&path, true, &args).unwrap().index, Some(1));
+        assert!(optional_filter(&path, true, &SelectionArgs::default()).is_err());
+    }
+
+    #[test]
+    fn legacy_and_new_config_formats_round_trip() {
+        let legacy: Config =
+            toml::from_str("target_input = 0x0f\n[monitor]\nmodel_name = 'M32U'\n").unwrap();
+        assert_eq!(legacy.monitor.unwrap().model_name.as_deref(), Some("M32U"));
+        let config = Config {
+            target_input: 15,
+            monitor: Some(MonitorFilter {
+                all: true,
+                ..Default::default()
+            }),
+        };
+        let encoded = toml::to_string_pretty(&config).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.target_input, 15);
+        assert!(decoded.monitor.unwrap().all);
+        // A typo must not silently discard the intended selection.
+        assert!(toml::from_str::<Config>("target_input = 15\n[monitor]\ndisplay = 1").is_err());
     }
 }
